@@ -40,6 +40,30 @@ const maxTruncationRetries = 3
 
 const minRetryWait = time.Second
 
+// marks a failure on the broker side: no answer, a 5xx answer or a snapshot that is missing or too old.
+// Restarting the connection check does not cure it, so callers treat it as transient.
+var ErrUnavailable = errors.New("vernemq unavailable")
+
+// a non-2xx answer of the management api; a 5xx one is also ErrUnavailable
+type statusError struct {
+	code   int
+	status string
+	body   string
+}
+
+func (this *statusError) Error() string {
+	return this.status + ":" + this.body
+}
+
+func (this *statusError) Is(target error) bool {
+	return target == ErrUnavailable && this.code >= 500
+}
+
+func isServerError(err error) bool {
+	var statusErr *statusError
+	return errors.As(err, &statusErr) && statusErr.code >= 500
+}
+
 // answers subscription and client checks from a periodically refreshed snapshot of all online sessions,
 // instead of one management api request per check: a filtered session/show scans every session and
 // drops rows that exceed the broker's row timeout, which reads as a missing subscription
@@ -76,6 +100,7 @@ func New(config configuration.Config, metrics *prometheus.Metrics) (*Vernemq, er
 		rowTimeout:      rowTimeout,
 		limit:           initialSnapshotLimit,
 		now:             time.Now,
+		liveRetryWaits:  []time.Duration{time.Second, 2 * time.Second},
 	}, nil
 }
 
@@ -89,9 +114,15 @@ type Vernemq struct {
 	rowTimeout      time.Duration
 	limit           int
 	now             func() time.Time
+	// waits before the retries of a live query answered with a 5xx; the broker answers a query
+	// process that crashed on a late subquery reply with an empty 500, which a second request usually avoids
+	liveRetryWaits []time.Duration
 
 	mux      sync.RWMutex
 	snapshot *snapshot
+
+	healthMux   sync.Mutex
+	unavailable bool
 }
 
 type snapshot struct {
@@ -118,8 +149,14 @@ func (this *Vernemq) Start(ctx context.Context, wg *sync.WaitGroup) error {
 				return
 			case <-timer.C:
 				err := this.refresh()
+				this.reportAvailability(err)
 				if err != nil {
-					this.config.GetLogger().Warn("unable to refresh vernemq subscription snapshot", "error", err, "retryIn", retryWait.String())
+					if errors.Is(err, ErrUnavailable) {
+						// reportAvailability logs the outage once, every further failed refresh is part of it
+						this.config.GetLogger().Debug("unable to refresh vernemq subscription snapshot", "error", err, "retryIn", retryWait.String())
+					} else {
+						this.config.GetLogger().Warn("unable to refresh vernemq subscription snapshot", "error", err, "retryIn", retryWait.String())
+					}
 					timer.Reset(retryWait)
 					retryWait = min(retryWait*2, this.refreshInterval)
 					continue
@@ -162,14 +199,19 @@ func (this *Vernemq) query(selection string) (table []Subscription, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			this.metrics.VerneRequestsFailed.Inc()
+		}
+	}()
 	resp, err := this.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		buf, _ := io.ReadAll(resp.Body)
-		return nil, errors.New(resp.Status + ":" + string(buf))
+		return nil, &statusError{code: resp.StatusCode, status: resp.Status, body: string(buf)}
 	}
 	temp := SubscriptionWrapper{}
 	err = json.NewDecoder(resp.Body).Decode(&temp)
@@ -177,6 +219,38 @@ func (this *Vernemq) query(selection string) (table []Subscription, err error) {
 		return nil, fmt.Errorf("unable to unmarshal vernemq session list: %w", err)
 	}
 	return temp.Table, nil
+}
+
+// like query, but retries a 5xx answer; a timeout or refused connection is not retried, it would only block the check longer
+func (this *Vernemq) queryLive(selection string) (table []Subscription, err error) {
+	for attempt := 0; ; attempt++ {
+		table, err = this.query(selection)
+		if err == nil || !isServerError(err) || attempt >= len(this.liveRetryWaits) {
+			this.reportAvailability(err)
+			return table, err
+		}
+		this.config.GetLogger().Debug("vernemq live query failed, retry", "error", err, "retryIn", this.liveRetryWaits[attempt].String())
+		time.Sleep(this.liveRetryWaits[attempt])
+	}
+}
+
+// logs only the change between available and unavailable, so an outage costs two lines instead of one per failed check
+func (this *Vernemq) reportAvailability(err error) {
+	unavailable := errors.Is(err, ErrUnavailable)
+	if err != nil && !unavailable {
+		return // not the broker's fault, the caller handles it
+	}
+	this.healthMux.Lock()
+	defer this.healthMux.Unlock()
+	if unavailable == this.unavailable {
+		return
+	}
+	this.unavailable = unavailable
+	if unavailable {
+		this.config.GetLogger().Warn("vernemq unavailable, checks that need a subscription or session state fail until it recovers", "error", err)
+	} else {
+		this.config.GetLogger().Info("vernemq available again")
+	}
 }
 
 func (this *Vernemq) store(table []Subscription, requested time.Time) {
@@ -196,17 +270,18 @@ func (this *Vernemq) store(table []Subscription, requested time.Time) {
 	this.mux.Lock()
 	defer this.mux.Unlock()
 	this.snapshot = next
+	this.metrics.VerneSnapshotTimestamp.Set(float64(requested.Unix()))
 }
 
 func (this *Vernemq) getSnapshot() (*snapshot, error) {
 	this.mux.RLock()
 	defer this.mux.RUnlock()
 	if this.snapshot == nil {
-		return nil, errors.New("no vernemq subscription snapshot available")
+		return nil, fmt.Errorf("%w: no subscription snapshot available", ErrUnavailable)
 	}
 	age := this.now().Sub(this.snapshot.created)
 	if age > this.maxAge {
-		return nil, fmt.Errorf("vernemq subscription snapshot is %v old, exceeds max age of %v", age.Round(time.Second), this.maxAge)
+		return nil, fmt.Errorf("%w: subscription snapshot is %v old, exceeds max age of %v", ErrUnavailable, age.Round(time.Second), this.maxAge)
 	}
 	return this.snapshot, nil
 }
@@ -252,7 +327,7 @@ func (this *Vernemq) CheckClient(clientId string) (onlineClientExists bool, err 
 // asks the broker directly whether an online session subscribes to topic; leaves the snapshot untouched
 func (this *Vernemq) ConfirmTopic(topic string) (bool, error) {
 	this.metrics.TopicsChecked.Inc()
-	table, err := this.query("--topic=" + url.QueryEscape(topic) + "&--limit=1")
+	table, err := this.queryLive("--topic=" + url.QueryEscape(topic) + "&--limit=1")
 	if err != nil {
 		return false, err
 	}
@@ -262,7 +337,7 @@ func (this *Vernemq) ConfirmTopic(topic string) (bool, error) {
 // asks the broker directly whether clientId has an online session; leaves the snapshot untouched
 func (this *Vernemq) ConfirmClient(clientId string) (bool, error) {
 	this.metrics.ClientsChecked.Inc()
-	table, err := this.query("--client_id=" + url.QueryEscape(clientId) + "&--limit=1")
+	table, err := this.queryLive("--client_id=" + url.QueryEscape(clientId) + "&--limit=1")
 	if err != nil {
 		return false, err
 	}

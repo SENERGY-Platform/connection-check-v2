@@ -92,6 +92,7 @@ func newTestVerne(t *testing.T, broker *fakeBroker) (*Vernemq, *time.Time) {
 	}
 	now := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
 	verne.now = func() time.Time { return now }
+	verne.liveRetryWaits = []time.Duration{0, 0}
 	return verne, &now
 }
 

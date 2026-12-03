@@ -31,6 +31,9 @@ type Metrics struct {
 	ClientsChecked       prometheus.Counter
 	ClientCheckLatencyMs prometheus.Gauge
 
+	VerneRequestsFailed    prometheus.Counter
+	VerneSnapshotTimestamp prometheus.Gauge
+
 	DevicesChecked       prometheus.Counter
 	DeviceCheckLatencyMs prometheus.Gauge
 
@@ -79,6 +82,14 @@ func NewMetrics(prefix string) *Metrics {
 		ClientCheckLatencyMs: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: prefix + "_client_check_latency_ms",
 			Help: "latency of device check in ms",
+		}),
+		VerneRequestsFailed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: prefix + "_verne_requests_failed",
+			Help: "count of failed vernemq management api requests since connection check startup, retries included",
+		}),
+		VerneSnapshotTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: prefix + "_verne_snapshot_timestamp_seconds",
+			Help: "unix time of the request that produced the current vernemq subscription snapshot",
 		}),
 		DevicesChecked: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: prefix + "_devices_checked",
@@ -138,6 +149,8 @@ func NewMetrics(prefix string) *Metrics {
 	reg.MustRegister(m.TopicCheckLatencyMs)
 	reg.MustRegister(m.ClientsChecked)
 	reg.MustRegister(m.ClientCheckLatencyMs)
+	reg.MustRegister(m.VerneRequestsFailed)
+	reg.MustRegister(m.VerneSnapshotTimestamp)
 	reg.MustRegister(m.DevicesChecked)
 	reg.MustRegister(m.DeviceCheckLatencyMs)
 	reg.MustRegister(m.HubsChecked)
