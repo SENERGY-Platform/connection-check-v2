@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/SENERGY-Platform/connection-check-v2/pkg/configuration"
 	"github.com/SENERGY-Platform/connection-check-v2/pkg/model"
+	"github.com/SENERGY-Platform/connection-check-v2/pkg/vernemq"
 )
 
 // PostStatesRefreshDevices godoc
@@ -38,7 +40,7 @@ func PostStatesRefreshDevices(config configuration.Config, worker Worker) (metho
 		var errs []model.StatesRefreshResponseErrItem
 		for _, reqItem := range reqItems {
 			if err = worker.CheckDeviceState(reqItem.ID, reqItem.LMResult, reqItem.SubResult); err != nil {
-				config.GetLogger().Error("device state refresh failed", "error", err)
+				logRefreshErr(config, err)
 				errs = append(errs, model.StatesRefreshResponseErrItem{ID: reqItem.ID, Error: err.Error()})
 			}
 		}
@@ -71,7 +73,7 @@ func PostStatesRefreshDevices(config configuration.Config, worker Worker) (metho
 // @Failure	400 {string} string "error message"
 // @Failure	500 {string} string "error message"
 // @Router /states/refresh/devices/{id} [patch]
-func PatchStatesRefreshDevice(_ configuration.Config, worker Worker) (method, path string, handlerFunc http.HandlerFunc) {
+func PatchStatesRefreshDevice(config configuration.Config, worker Worker) (method, path string, handlerFunc http.HandlerFunc) {
 	return http.MethodPatch, "/states/refresh/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
 		defer recoverFromPanic(w)
 		id := r.PathValue("id")
@@ -85,6 +87,7 @@ func PatchStatesRefreshDevice(_ configuration.Config, worker Worker) (method, pa
 			return
 		}
 		if err = worker.CheckDeviceState(id, lmResult, subResult); err != nil {
+			logRefreshErr(config, err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -107,6 +110,15 @@ func Swagger(_ configuration.Config, _ Worker) (method, path string, handlerFunc
 			return
 		}
 	}
+}
+
+// the worker no longer logs a failed check itself, so this is the only line; a vernemq outage is the broker's, not ours
+func logRefreshErr(config configuration.Config, err error) {
+	if errors.Is(err, vernemq.ErrUnavailable) {
+		config.GetLogger().Warn("device state refresh failed", "error", err)
+		return
+	}
+	config.GetLogger().Error("device state refresh failed", "error", err)
 }
 
 func recoverFromPanic(writer http.ResponseWriter) {

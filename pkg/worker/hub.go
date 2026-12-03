@@ -19,6 +19,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -43,7 +44,7 @@ func (this *Worker) RunHubLoop(ctx context.Context, wg *sync.WaitGroup) error {
 	if err != nil {
 		return err
 	}
-	errHandler := getErrorHandler(this.config)
+	errHandler := getErrorHandler(this.config.GetLogger(), "hub check failed", this.config.MaxErrorCountTilFatal, exit)
 	t := time.NewTicker(dur)
 	wg.Add(1)
 	go func() {
@@ -84,14 +85,22 @@ func (this *Worker) runHubCheck() (resets int, err error) {
 		return resets, err
 	}
 	this.noHubToCheck = false
+	err = this.checkHub(hub)
+	if err != nil {
+		return resets, fmt.Errorf("hub %v (owner %v): %w", hub.Id, hub.OwnerId, err)
+	}
+	return resets, nil
+}
+
+func (this *Worker) checkHub(hub models.ExtendedHub) error {
 	if this.config.TopicGenerator == "lorawan" {
 		if this.chirpGateway == nil || this.chirpTenant == nil {
 			this.config.GetLogger().Error("no connection check provider available", "hubId", hub.Id)
-			return resets, nil
+			return nil
 		}
 		eui := lpc.GetHubEUI(&hub.Hub)
 		if eui == nil {
-			return resets, nil
+			return nil
 		}
 		ctx, cf := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cf()
@@ -105,7 +114,7 @@ func (this *Worker) runHubCheck() (resets int, err error) {
 				Search: hub.Name,
 			})
 			if err != nil {
-				return resets, err
+				return err
 			}
 			for _, g := range gw.Result {
 				// Check if any of the found gateways has a matching EUI.
@@ -115,16 +124,16 @@ func (this *Worker) runHubCheck() (resets int, err error) {
 						Id: g.TenantId,
 					})
 					if err != nil || tenant.Tenant == nil {
-						return resets, err
+						return err
 					}
 					for k, v := range tenant.Tenant.Tags {
 						if k == lpc_model.ChirpTagUserId && v == hub.OwnerId {
 							isOnline := g.State == chirpstack.GatewayState_ONLINE
 							if (hub.ConnectionState == models.ConnectionStateOnline) != isOnline {
 								this.config.GetLogger().Info("setting hub state", "hubId", hub.Id, "online", isOnline)
-								return resets, this.updateHubState(hub, isOnline, false)
+								return this.updateHubState(hub, isOnline, false)
 							}
-							return resets, nil
+							return nil
 						}
 					}
 				}
@@ -134,28 +143,27 @@ func (this *Worker) runHubCheck() (resets int, err error) {
 			}
 			offset += limit
 		}
-		return resets, nil
+		return nil
 	}
 	isOnline, err := this.verne.CheckClient(hub.Id)
 	if err != nil {
-		return resets, err
+		return err
 	}
 	if hub.ConnectionState == models.ConnectionStateUnknown {
-		return resets, this.updateHubState(hub, isOnline, true)
+		return this.updateHubState(hub, isOnline, true)
 	}
 	expected := hub.ConnectionState == models.ConnectionStateOnline
 	if expected != isOnline {
-		return resets, this.updateHubState(hub, isOnline, true)
+		return this.updateHubState(hub, isOnline, true)
 	}
-	return resets, nil
+	return nil
 }
 
 // fromVerne marks a state that was derived from the subscription snapshot
 func (this *Worker) updateHubState(hub model.ExtendedHub, online bool, fromVerne bool) error {
 	reloaded, err := this.hubprovider.GetHub(hub.Id)
 	if err != nil {
-		this.config.GetLogger().Error("unable to reload hub info", "hubId", hub.Id, "error", err)
-		return err
+		return fmt.Errorf("reloading hub failed: %w", err)
 	}
 	currentlyOnline := reloaded.ConnectionState == models.ConnectionStateOnline
 	if currentlyOnline == online && reloaded.ConnectionState != models.ConnectionStateUnknown {
@@ -166,8 +174,7 @@ func (this *Worker) updateHubState(hub model.ExtendedHub, online bool, fromVerne
 		if !currentlyOnline && fromVerne {
 			stillOnline, err := this.verne.ConfirmClient(hub.Id)
 			if err != nil {
-				this.config.GetLogger().Error("confirming hub session failed", "hubId", hub.Id, "error", err)
-				return err
+				return fmt.Errorf("confirming hub session failed: %w", err)
 			}
 			if !stillOnline {
 				if reloaded.ConnectionState != models.ConnectionStateUnknown {
@@ -182,8 +189,7 @@ func (this *Worker) updateHubState(hub model.ExtendedHub, online bool, fromVerne
 	if currentlyOnline && fromVerne {
 		stillOnline, err := this.verne.ConfirmClient(hub.Id)
 		if err != nil {
-			this.config.GetLogger().Error("confirming hub session failed", "hubId", hub.Id, "error", err)
-			return err
+			return fmt.Errorf("confirming hub session failed: %w", err)
 		}
 		if stillOnline {
 			return nil

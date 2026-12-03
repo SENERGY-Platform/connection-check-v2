@@ -52,7 +52,8 @@ func (this *switchableHubs) GetNextHub() (models.ExtendedHub, int, error) {
 	return this.guardHubs.GetNextHub()
 }
 
-// captureLogLevels runs fn with the worker's logger writing into a pipe and returns the level of every line with msg.
+// captureLogLevels runs fn with the worker's logger writing into a pipe and returns the level of every line with msg,
+// or of every line when msg is empty.
 func captureLogLevels(t *testing.T, setup *guardSetup, msg string, fn func()) (levels []string) {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -73,7 +74,7 @@ func captureLogLevels(t *testing.T, setup *guardSetup, msg string, fn func()) (l
 				Level string `json:"level"`
 				Msg   string `json:"msg"`
 			}{}
-			if json.Unmarshal(scanner.Bytes(), &line) == nil && line.Msg == msg {
+			if json.Unmarshal(scanner.Bytes(), &line) == nil && (msg == "" || line.Msg == msg) {
 				result = append(result, line.Level)
 			}
 		}

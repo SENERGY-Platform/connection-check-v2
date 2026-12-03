@@ -19,8 +19,9 @@ package worker
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/SENERGY-Platform/connection-check-v2/pkg/providers"
 	"github.com/SENERGY-Platform/connection-check-v2/pkg/topicgenerator"
 	"github.com/SENERGY-Platform/connection-check-v2/pkg/topicgenerator/common"
+	"github.com/SENERGY-Platform/connection-check-v2/pkg/vernemq"
 	"github.com/SENERGY-Platform/models/go/models"
 	"github.com/chirpstack/chirpstack/api/go/v4/api"
 )
@@ -124,7 +126,7 @@ func (this *Worker) RunDeviceLoop(ctx context.Context, wg *sync.WaitGroup) error
 	if err != nil {
 		return err
 	}
-	errHandler := getErrorHandler(this.config)
+	errHandler := getErrorHandler(this.config.GetLogger(), "device check failed", this.config.MaxErrorCountTilFatal, exit)
 	t := time.NewTicker(dur)
 	wg.Add(1)
 	go func() {
@@ -157,21 +159,49 @@ func (this *Worker) CheckDeviceState(deviceID string, lmResult, subResult int) e
 		return err
 	}
 	isOnline, subFromSnapshot, err := this.getDeviceState(device, lmResult, subResult)
-	if err != nil {
-		if errors.Is(err, noStateChecksErr) {
-			return nil
-		}
-		this.config.GetLogger().Error("checking device state failed", "deviceId", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return err
+	if errors.Is(err, noStateChecksErr) {
+		return nil
 	}
-	return this.setDeviceState(device, isOnline, subFromSnapshot, lmResult, subResult)
+	if err != nil {
+		return wrapDeviceErr(device, err)
+	}
+	return wrapDeviceErr(device, this.setDeviceState(device, isOnline, subFromSnapshot, lmResult, subResult))
 }
 
-func getErrorHandler(config configuration.Config) func(error) {
-	if config.MaxErrorCountTilFatal >= 0 {
-		return getFatalErrOnRepeatHandler(config.MaxErrorCountTilFatal)
-	} else {
-		return getLogErrorHandler()
+// adds the device to an error, so the single line that logs it identifies the device
+func wrapDeviceErr(device model.ExtendedDevice, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("device %v (owner %v, local id %v): %w", device.Id, device.OwnerId, device.LocalId, err)
+}
+
+func exit() {
+	os.Exit(1)
+}
+
+// getErrorHandler logs each error of a check loop once, as msg, and calls exitFn once more than maxCount errors followed
+// each other; a negative maxCount never exits. A vernemq outage neither counts nor resets the count: restarting does not
+// bring the broker back, and the vernemq client logs the outage itself.
+func getErrorHandler(logger *slog.Logger, msg string, maxCount int64, exitFn func()) func(error) {
+	var counter int64 = 0
+	mux := sync.Mutex{}
+	return func(err error) {
+		mux.Lock()
+		defer mux.Unlock()
+		switch {
+		case err == nil:
+			counter = 0
+		case errors.Is(err, vernemq.ErrUnavailable):
+			logger.Debug(msg, "error", err)
+		default:
+			counter = counter + 1
+			logger.Error(msg, "error", err)
+			if maxCount >= 0 && counter > maxCount {
+				logger.Error("too many consecutive errors, exiting", "count", counter, "error", err)
+				exitFn()
+			}
+		}
 	}
 }
 
@@ -183,32 +213,6 @@ func (this *Worker) logNothingToCheck(alreadyLogged *bool, msg string) {
 	}
 	*alreadyLogged = true
 	this.config.GetLogger().Info(msg)
-}
-
-func getLogErrorHandler() func(error) {
-	return func(err error) {
-		if err != nil {
-			slog.Default().Error("getLogErrorHandler()", "error", err)
-		}
-	}
-}
-
-func getFatalErrOnRepeatHandler(maxCount int64) func(error) {
-	var counter int64 = 0
-	mux := sync.Mutex{}
-	return func(err error) {
-		mux.Lock()
-		defer mux.Unlock()
-		if err == nil {
-			counter = 0
-		} else {
-			counter = counter + 1
-			slog.Default().Error("getFatalErrOnRepeatHandler", "error", err)
-			if counter > maxCount {
-				log.Fatalln("ERROR:", err)
-			}
-		}
-	}
 }
 
 func (this *Worker) runDeviceCheck() (resets int, err error) {
@@ -225,15 +229,14 @@ func (this *Worker) runDeviceCheck() (resets int, err error) {
 	}
 	this.noDeviceToCheck = false
 	isOnline, subFromSnapshot, err := this.getDeviceState(device, 0, 0)
+	if errors.Is(err, noStateChecksErr) {
+		return resets, nil
+	}
 	if err != nil {
-		if errors.Is(err, noStateChecksErr) {
-			return resets, nil
-		}
-		this.config.GetLogger().Error("checking device state failed", "deviceId", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return resets, err
+		return resets, wrapDeviceErr(device, err)
 	}
 	this.metrics.DeviceCheckLatencyMs.Set(float64(time.Since(start).Milliseconds()))
-	return resets, this.setDeviceState(device, isOnline, subFromSnapshot, 0, 0)
+	return resets, wrapDeviceErr(device, this.setDeviceState(device, isOnline, subFromSnapshot, 0, 0))
 }
 
 func (this *Worker) setDeviceState(device model.ExtendedDevice, isOnline, subFromSnapshot bool, lmResult, subResult int) error {
@@ -275,6 +278,9 @@ func (this *Worker) getDeviceState(device model.ExtendedDevice, lmResult, subRes
 		}()
 	}
 	switch {
+	case lmCheckErr != nil && errors.Is(subCheckErr, vernemq.ErrUnavailable):
+		// the last message check failed for its own reason, which must not pass as a broker outage
+		return false, false, lmCheckErr
 	case lmCheckErr != nil && subCheckErr != nil:
 		return false, false, errors.Join(lmCheckErr, subCheckErr)
 	case lmCheckErr != nil && !subAvailable:
@@ -301,8 +307,7 @@ func (this *Worker) checkLastMessages(device model.ExtendedDevice) (isOnline, av
 	}
 	maxAge, ok, err := getLastMessageAttr(device.Attributes)
 	if err != nil {
-		this.config.GetLogger().Error("getting last message attribute failed", "device", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return false, false, err
+		return false, false, fmt.Errorf("getting last message attribute failed: %w", err)
 	}
 	if !ok {
 		return false, false, nil
@@ -314,8 +319,7 @@ func (this *Worker) checkLastMessages(device model.ExtendedDevice) (isOnline, av
 	this.config.GetLogger().Debug("LAST MESSAGE CHECK", "device", device.Id, "attributes", device.Attributes, "maxAge", maxAge, "service-ids", serviceIDs)
 	isOnline, err = this.lmProvider.CheckLastMessages(device.Id, serviceIDs, maxAge)
 	if err != nil {
-		this.config.GetLogger().Error("checking last messages failed", "device", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return false, false, err
+		return false, false, fmt.Errorf("checking last messages failed: %w", err)
 	}
 	return isOnline, true, nil
 }
@@ -326,13 +330,11 @@ func (this *Worker) checkTopicsWrapper(device model.ExtendedDevice) (isOnline, a
 		if errors.Is(err, common.NoSubscriptionExpected) {
 			return false, false, nil
 		}
-		this.config.GetLogger().Error("getting topics failed", "device", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return false, false, err
+		return false, false, fmt.Errorf("getting topics failed: %w", err)
 	}
 	isOnline, err = this.checkTopics(topics)
 	if err != nil {
-		this.config.GetLogger().Error("checking topics failed", "device", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return false, false, err
+		return false, false, fmt.Errorf("checking topics failed: %w", err)
 	}
 	return isOnline, true, nil
 }
@@ -356,8 +358,7 @@ func (this *Worker) checkTopics(topics []string) (onlineSubscriptionExists bool,
 func (this *Worker) updateDeviceState(device model.ExtendedDevice, online, subFromSnapshot bool, lmResult, subResult int) error {
 	reloaded, err := this.deviceprovider.GetDevice(device.Id)
 	if err != nil {
-		this.config.GetLogger().Error("updating device state failed", "device", device.Id, "owner", device.OwnerId, "deviceLocalId", device.LocalId, "error", err)
-		return err
+		return fmt.Errorf("reloading device failed: %w", err)
 	}
 	currentlyOnline := reloaded.ConnectionState == models.ConnectionStateOnline
 	if currentlyOnline == online && reloaded.ConnectionState != models.ConnectionStateUnknown && model.GetMonitorConnectionState(reloaded) == "" {
@@ -368,8 +369,7 @@ func (this *Worker) updateDeviceState(device model.ExtendedDevice, online, subFr
 		if !currentlyOnline && subFromSnapshot && this.verne != nil && subResult == 0 {
 			subscribed, expected, err := this.confirmTopics(reloaded)
 			if err != nil {
-				this.config.GetLogger().Error("confirming device subscription failed", "device", reloaded.Id, "owner", reloaded.OwnerId, "deviceLocalId", reloaded.LocalId, "error", err)
-				return err
+				return fmt.Errorf("confirming device subscription failed: %w", err)
 			}
 			if expected && !subscribed {
 				isOnline, _, err := this.getDeviceState(reloaded, lmResult, -1)
@@ -390,8 +390,7 @@ func (this *Worker) updateDeviceState(device model.ExtendedDevice, online, subFr
 	if currentlyOnline && this.verne != nil && subResult == 0 {
 		subscribed, _, err := this.confirmTopics(reloaded)
 		if err != nil {
-			this.config.GetLogger().Error("confirming device subscription failed", "device", reloaded.Id, "owner", reloaded.OwnerId, "deviceLocalId", reloaded.LocalId, "error", err)
-			return err
+			return fmt.Errorf("confirming device subscription failed: %w", err)
 		}
 		if subscribed {
 			isOnline, _, err := this.getDeviceState(reloaded, lmResult, 1)
