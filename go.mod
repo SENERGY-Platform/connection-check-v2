@@ -6,9 +6,9 @@ require (
 	github.com/SENERGY-Platform/api-docs-provider/lib/client v0.0.3
 	github.com/SENERGY-Platform/device-repository v1.0.0
 	github.com/SENERGY-Platform/go-service-base/struct-logger v0.8.2
-	github.com/SENERGY-Platform/lorawan-platform-connector v0.0.51
+	github.com/SENERGY-Platform/lorawan-platform-connector v0.0.52
 	github.com/SENERGY-Platform/models/go v0.0.0-20261124133222-4fa8ec1f8523
-	github.com/SENERGY-Platform/mqtt-platform-connector v0.0.63
+	github.com/SENERGY-Platform/mqtt-platform-connector v0.1.9
 	github.com/chirpstack/chirpstack/api/go/v4 v4.20.2
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/google/uuid v1.6.0
@@ -36,7 +36,7 @@ require (
 	github.com/SENERGY-Platform/go-env-loader v0.5.4 // indirect
 	github.com/SENERGY-Platform/mgw-cloud-proxy/cert-manager/lib v0.0.4 // indirect
 	github.com/SENERGY-Platform/permissions-v2 v1.2.1 // indirect
-	github.com/SENERGY-Platform/platform-connector-lib v0.0.0-20261201110531-5ab657f248b1 // indirect
+	github.com/SENERGY-Platform/platform-connector-lib v0.0.0-20261202095957-931d8f56c675 // indirect
 	github.com/SENERGY-Platform/service-commons v0.0.0-20261201094949-965e4db3037c // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bradfitz/gomemcache v0.0.0-20260422231931-4d751bb6e37c // indirect
